@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>P2P file sharing: live demo</title>
+<style>
+:root{--bg:#0f1613;--ink:#eef2ee;--quiet:#a9b5ae;--line:#313d37;--wait:#26312c;--warn:#ff9a6b;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 "DM Sans","Segoe UI",system-ui,sans-serif}
+main{max-width:1400px;margin:0 auto;padding:22px 28px 30px}
+h1,h2,p{margin:0}h1{font-size:30px;line-height:1.1;letter-spacing:-.02em}h2{font-size:17px;margin-bottom:10px}
+.q{color:var(--quiet)}
+header{display:flex;flex-wrap:wrap;gap:14px 24px;align-items:center;justify-content:space-between}
+.acts{display:flex;gap:10px}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 18px;border-radius:10px;border:1.5px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+button:hover:not(:disabled){border-color:var(--ink)}button:disabled{opacity:.45;cursor:default}
+button:focus-visible{outline:3px solid #4a9bf5;outline-offset:2px}
+button.go{background:#4a9bf5;border-color:#4a9bf5;color:#0b1420}
+#status{margin:14px 0 6px;font-size:18px;min-height:1.5em;font-variant-numeric:tabular-nums}
+.top{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:32px;align-items:start}
+#net{display:block;width:100%;height:440px}#flow{display:block;width:100%;height:170px}
+.peer{display:grid;grid-template-columns:auto minmax(0,1fr) auto 70px;gap:12px;align-items:center;padding:7px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.peer b{display:flex;gap:9px;align-items:center}.peer b::before{content:"";width:13px;height:13px;border-radius:4px;background:var(--c)}
+.peer button{padding:0;min-height:38px;font-size:15px}.off{color:var(--quiet)}
+.bar{height:9px;border-radius:5px;background:var(--wait);overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--c);transition:width .25s}
+.low{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:26px 32px;margin-top:14px;border-top:1px solid var(--line);padding-top:18px}
+#map{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px}
+#map i{aspect-ratio:1.25;border-radius:4px;background:var(--wait);display:grid;place-items:center;font-weight:700;font-style:normal;font-size:13px;color:#0b1420}
+#map i.fly{background:transparent;box-shadow:inset 0 0 0 2px var(--c);color:var(--ink)}
+ul{list-style:none;margin:0;padding:0;min-height:96px}li{display:flex;gap:12px;padding:2px 0}li.bad span{color:var(--warn)}
+time{flex:none;width:60px;text-align:right;color:var(--quiet);font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{font-weight:500;color:var(--quiet);text-align:right;padding:2px 0}
+td{text-align:right;padding:5px 0;border-top:1px solid var(--line)}th:first-child,td:first-child{text-align:left}
+footer{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);color:var(--quiet);font-size:15px}
+@media(max-width:900px){.top,.low{grid-template-columns:minmax(0,1fr)}#net{height:360px}#map{grid-template-columns:repeat(12,minmax(0,1fr))}main{padding:18px 16px}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Peer-to-peer file sharing</h1><p class="q" id="file">Connecting…</p></div>
+    <div class="acts"><button id="add">Add peer</button><button id="start" class="go">Start download</button></div>
+  </header>
+  <p id="status" role="status"></p>
+  <div class="top">
+    <canvas id="net" role="img" aria-label="Peers sending chunks to the downloader in the middle"></canvas>
+    <div>
+      <div id="peers"></div>
+      <h2 style="margin-top:20px">Total throughput (MB/s), by peer</h2>
+      <canvas id="flow" role="img" aria-label="Throughput over time, stacked by peer"></canvas>
+    </div>
+  </div>
+  <div class="low">
+    <section><h2>Chunks, numbered by the peer that sent them</h2><div id="map"></div></section>
+    <section><h2>Events</h2><ul id="events"></ul><h2 style="margin-top:16px">Finished runs</h2><div id="history"></div></section>
+  </div>
+  <footer>Rozain Rajput (23108134), Saad Saleem (23108129), Muhammad Azaan (23108119). CSC 4106 Parallel and Distributed Computing, Section A, Project 13.</footer>
+</main>
+<script src="/viz.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let s = null, peerKey = "", samples = [], last = -1;
+
+const post = async (url, btn) => {
+  if (btn) btn.disabled = true;
+  try { await fetch(url, { method: "POST" }); } finally { if (btn) btn.disabled = false; }
+  tick();
+};
+$("start").onclick = e => post("/start", e.target);
+$("add").onclick = e => post("/add", e.target);
+
+function update() {
+  const busy = s.status === "downloading", done = s.cells.filter(c => c > 0).length;
+  $("file").textContent = `${s.name}, ${s.mb.toFixed(0)} MB in ${s.total} chunks. Each peer uploads at up to ${s.limit} MB/s over TCP.`;
+  $("status").textContent = busy ? `Downloading: ${done} of ${s.total} chunks, ${s.elapsed.toFixed(1)} s` : s.message;
+  $("start").disabled = busy;
+  $("start").textContent = s.history.length ? "Download again" : "Start download";
+  $("add").disabled = s.peers.filter(p => p.alive).length >= s.max_peers;
+
+  if (busy) {
+    if (s.elapsed < last) samples = [];
+    last = s.elapsed;
+    samples.push({ t: s.elapsed, v: Object.fromEntries(s.peers.map(p => [p.n, p.rate])) });
+  }
+
+  const map = $("map");
+  while (map.children.length < s.total) map.append(document.createElement("i"));
+  s.cells.forEach((c, k) => {
+    const el = map.children[k], n = Math.abs(c);
+    el.className = c < 0 ? "fly" : "";
+    el.style.setProperty("--c", HUE[n] || "");
+    el.style.background = c > 0 ? HUE[n] : "";
+    el.textContent = c ? n : "";
+  });
+
+  // Rebuild rows only when peers change, so a Kill button never moves mid-click.
+  const key = s.peers.map(p => p.n + (p.alive ? "a" : "d")).join();
+  if (key !== peerKey) {
+    peerKey = key;
+    $("peers").innerHTML = s.peers.map(p => `<div class="peer ${p.alive ? "" : "off"}" style="--c:${HUE[p.n]}"><b>Peer ${p.n}</b>
+      <div class="bar"><i id="bar${p.n}"></i></div><span id="num${p.n}"></span>${p.alive
+      ? `<button data-kill="${p.n}" aria-label="Kill peer ${p.n}">Kill</button>` : "<span>offline</span>"}</div>`).join("")
+      || `<p class="q">No peers. Add one to continue.</p>`;
+    $("peers").querySelectorAll("[data-kill]").forEach(b => b.onclick = () => post("/kill/" + b.dataset.kill, b));
+  }
+  for (const p of s.peers) {
+    $("bar" + p.n).style.width = Math.min(100, 100 * p.rate / s.limit) + "%";
+    $("num" + p.n).textContent = `${p.rate.toFixed(1)} MB/s, ${p.chunks} chunks`;
+  }
+  $("events").innerHTML = s.events.map(([t, m]) => `<li class="${/failed/.test(m) ? "bad" : ""}"><time>${t.toFixed(2)} s</time><span>${m}</span></li>`).join("")
+    || `<li class="q">Nothing yet.</li>`;
+  $("history").innerHTML = s.history.length ? `<table><tr><th>Peers at start</th><th>Time</th><th>Speed</th><th>Retried</th></tr>` +
+    s.history.map(h => `<tr><td>${h.peers}${h.changed ? " (changed)" : ""}</td><td>${h.seconds.toFixed(2)} s</td><td>${h.speed.toFixed(1)} MB/s</td><td>${h.retries}</td></tr>`).join("") + `</table>`
+    : `<p class="q">Each finished download is listed here.</p>`;
+  drawFlow($("flow"), samples, s.limit * (1 + Math.max(1, ...samples.map(x => Object.values(x.v).filter(Boolean).length))));
+}
+
+// The server reports a chunk as in flight, not how far it is, so its position on
+// the line is estimated from the upload limit.
+function frame(now) {
+  if (s) {
+    const busy = s.status === "downloading", chunkMs = s.mb / s.total / s.limit * 1000;
+    const done = s.cells.filter(c => c > 0).length, over = s.status === "finished";
+    drawNetwork($("net"), {
+      cells: s.cells, big: Math.round(100 * done / s.total) + "%",
+      small: (over ? s.history.at(-1).speed : s.speed).toFixed(1) + " MB/s",
+      peers: s.peers.map(p => ({ n: p.n, state: p.alive ? "online" : "killed", label: p.alive ? `Peer ${p.n}` : "offline",
+        frac: busy && p.alive && s.cells.includes(-p.n) ? (now / Math.max(chunkMs, 350) + p.n * .27) % 1 : null })),
+    });
+  }
+  requestAnimationFrame(frame);
+}
+
+async function tick() {
+  try { s = await (await fetch("/state")).json(); } catch { $("status").textContent = "The demo program is not running."; return; }
+  update();
+}
+setInterval(tick, 250);
+tick();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
